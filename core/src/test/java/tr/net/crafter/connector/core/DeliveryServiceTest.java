@@ -466,6 +466,7 @@ class DeliveryServiceTest {
 
     @Test
     void hytale_username_and_player_name_use_the_live_name() throws Exception {
+        settings.onlineOnly(false); // the fake API filters players= case-sensitively
         game.joinNamed("PlayerOne");
         api.enqueue("cmd_1", "say thanks {player_name} / {username}", "playerone", null, null, "hytale");
 

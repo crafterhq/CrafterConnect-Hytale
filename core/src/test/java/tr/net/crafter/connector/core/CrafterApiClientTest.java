@@ -261,7 +261,7 @@ class CrafterApiClientTest {
 
     @Test
     void network_failures_surface_as_api_errors() {
-        api.injectNetworkError("/plugin/v2/commands");
+        api.injectNetworkErrors("/plugin/v2/commands", 10);
         CrafterApiException error = assertThrows(CrafterApiException.class, () -> client.poll(null, 0));
         assertFalse(error instanceof TokenRevokedException);
         assertFalse(error.getMessage().contains(FakeCrafterApi.ISSUED_TOKEN));

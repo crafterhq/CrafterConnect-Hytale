@@ -183,7 +183,15 @@ final class FakeCrafterApi implements AutoCloseable {
 
     /** The next request to {@code path} fails at the network level (connection closed without a response). */
     void injectNetworkError(String path) {
-        enqueueInjection(path, HttpExchange::close);
+        injectNetworkErrors(path, 1);
+    }
+
+    /**
+     * The next {@code count} requests to {@code path} fail at the network level. HttpClient retries an idempotent GET
+     * on a closed connection by itself, so GET tests need more than one.
+     */
+    void injectNetworkErrors(String path, int count) {
+        for (int i = 0; i < count; i++) enqueueInjection(path, HttpExchange::close);
     }
 
     private void enqueueInjection(String path, Injected response) {
