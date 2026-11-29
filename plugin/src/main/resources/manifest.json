@@ -1,0 +1,15 @@
+{
+  "Group": "Crafter",
+  "Name": "CrafterConnector",
+  "Version": "${version}",
+  "Description": "Delivers Crafter store purchases to this Hytale server",
+  "Authors": [
+    {
+      "Name": "Crafter",
+      "Url": "https://crafter.net.tr"
+    }
+  ],
+  "Website": "https://crafter.net.tr",
+  "Main": "tr.net.crafter.connector.hytale.CrafterConnectorPlugin",
+  "ServerVersion": ">=${hytaleServerVersion}"
+}
