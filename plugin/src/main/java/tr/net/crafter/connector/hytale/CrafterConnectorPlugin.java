@@ -196,8 +196,8 @@ public final class CrafterConnectorPlugin extends JavaPlugin implements GameAdap
                     host = address.getHostString();
                     port = address.getPort();
                 }
-            } catch (RuntimeException notBound) {
-                // not bound yet: keep the defaults
+            } catch (RuntimeException | java.net.SocketException notBound) {
+                // not bound yet or no usable interface: keep the defaults
             }
             lastInfo = new ServerInfo(
                     serverConfig == null ? null : serverConfig.getServerName(),
