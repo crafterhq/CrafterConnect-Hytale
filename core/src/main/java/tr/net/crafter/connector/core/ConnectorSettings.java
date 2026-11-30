@@ -3,6 +3,10 @@ package tr.net.crafter.connector.core;
 /** Connector settings shared by every game (backend docs/architecture/game-connectors.md section 6). */
 public final class ConnectorSettings {
     public static final String DEFAULT_API_URL = "https://api.crafter.net.tr";
+    /** WebSocket protocol 3 with automatic HTTP fallback (default). */
+    public static final String TRANSPORT_AUTO = "auto";
+    /** HTTP long-poll only (sections 4.3-4.5), no WebSocket. */
+    public static final String TRANSPORT_HTTP = "http";
 
     private String apiUrl = DEFAULT_API_URL;
     private String serverToken = "";
@@ -10,6 +14,8 @@ public final class ConnectorSettings {
     private boolean onlineOnly = true;
     private int commandDelayMs = 250;
     private boolean debug;
+    private String transport = TRANSPORT_AUTO;
+    private String wsUrl;
 
     public String apiUrl() {
         return apiUrl;
@@ -65,6 +71,26 @@ public final class ConnectorSettings {
         return this;
     }
 
+    /** {@link #TRANSPORT_AUTO} or {@link #TRANSPORT_HTTP}. */
+    public String transport() {
+        return transport;
+    }
+
+    public ConnectorSettings transport(String value) {
+        transport = TRANSPORT_HTTP.equalsIgnoreCase(value == null ? "" : value.strip()) ? TRANSPORT_HTTP : TRANSPORT_AUTO;
+        return this;
+    }
+
+    /** WebSocket URL override; null or blank = derived from {@link #apiUrl()}. */
+    public String wsUrl() {
+        return wsUrl;
+    }
+
+    public ConnectorSettings wsUrl(String value) {
+        wsUrl = value;
+        return this;
+    }
+
     /** API base URL without trailing slashes; blank means the default. */
     public String normalizedApiUrl() {
         if (apiUrl == null || apiUrl.isBlank()) return DEFAULT_API_URL;
@@ -92,6 +118,6 @@ public final class ConnectorSettings {
     public String toString() {
         return "ConnectorSettings[apiUrl=" + normalizedApiUrl() + ", token=" + DeliveryService.tokenPrefix(serverToken)
                 + ", pollIntervalSeconds=" + pollIntervalSeconds + ", onlineOnly=" + onlineOnly
-                + ", commandDelayMs=" + commandDelayMs + ", debug=" + debug + "]";
+                + ", commandDelayMs=" + commandDelayMs + ", debug=" + debug + ", transport=" + transport + "]";
     }
 }

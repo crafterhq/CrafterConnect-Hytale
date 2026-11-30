@@ -7,7 +7,8 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Connector-side variables (protocol section 5): {player_id}, {steamid64}, {username}, {player_name}, {userid}.
+ * Connector-side variables (protocol section 5): {player_id}, {steamid64}, {username}, {player_name}, {userid},
+ * {player_uuid} (Hytale profile UUID, #674).
  * One pass, unknown tokens are left as they are, unsafe values are rejected.
  */
 public final class CommandTemplate {
@@ -16,6 +17,9 @@ public final class CommandTemplate {
 
     /** Variables that need the player to be online on this server. */
     public static final List<String> ONLINE_VARIABLES = List.of("player_name", "userid");
+
+    /** Needs the player online unless the command carries a {@code hytale_uuid} identity. */
+    public static final List<String> UUID_VARIABLES = List.of("player_uuid");
 
     /** Result of {@link #render}: the command, or null with a nack reason in {@code failure}. */
     public record Rendered(String command, String failure) {
@@ -81,6 +85,10 @@ public final class CommandTemplate {
         values.put("username", online != null ? online.name() : command.player());
         values.put("player_name", online != null ? online.name() : null);
         values.put("userid", online != null ? online.userId() : null);
+        boolean linked = command.identity() != null && "hytale_uuid".equals(command.identity().type());
+        String uuid = linked ? OnlinePlayer.normalizeUuid(command.identity().value())
+                : online != null ? OnlinePlayer.normalizeUuid(online.uuid()) : null;
+        values.put("player_uuid", uuid);
         return values;
     }
 }

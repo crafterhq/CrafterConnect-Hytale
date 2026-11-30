@@ -2,6 +2,8 @@ package tr.net.crafter.connector.hytale;
 
 import com.hypixel.hytale.server.core.Message;
 import com.hypixel.hytale.server.core.command.system.CommandContext;
+import com.hypixel.hytale.server.core.command.system.CommandSender;
+import com.hypixel.hytale.server.core.command.system.arguments.system.OptionalArg;
 import com.hypixel.hytale.server.core.command.system.arguments.system.RequiredArg;
 import com.hypixel.hytale.server.core.command.system.arguments.types.ArgTypes;
 import com.hypixel.hytale.server.core.command.system.basecommands.AbstractCommandCollection;
@@ -9,17 +11,23 @@ import com.hypixel.hytale.server.core.command.system.basecommands.CommandBase;
 import tr.net.crafter.connector.core.ConnectFailedException;
 import tr.net.crafter.connector.core.ConnectorSettings;
 import tr.net.crafter.connector.core.DeliveryService;
+import tr.net.crafter.connector.core.PlayerLinkFlow;
+import java.util.List;
+import java.util.UUID;
 
 /**
- * {@code /crafter connect <CODE>}, {@code /crafter status}, {@code /crafter reload}. Console only: the link code and
- * the token belong to the server admin, not to players.
+ * {@code /crafter connect <CODE>}, {@code /crafter status}, {@code /crafter reload}: console only (the server link code
+ * and the token belong to the server admin). {@code /crafter link [code]}: for players, links their account to their
+ * store account (#674); open to every player, so this collection and {@code link} need no permission.
  */
 final class CrafterCommand extends AbstractCommandCollection {
     CrafterCommand(CrafterConnectorPlugin plugin) {
         super("crafter", "Crafter store connector");
+        requireNoPermission();
         addSubCommand(new Connect(plugin));
         addSubCommand(new Status(plugin));
         addSubCommand(new Reload(plugin));
+        addSubCommand(new Link(plugin));
     }
 
     private static boolean consoleOnly(CommandContext context) {
@@ -82,7 +90,8 @@ final class CrafterCommand extends AbstractCommandCollection {
             boolean linked = settings.serverToken() != null && !settings.serverToken().isBlank();
             context.sendMessage(Message.raw("[Crafter] v" + CrafterConnectorPlugin.VERSION + ", linked: " + linked
                     + " (token " + DeliveryService.tokenPrefix(settings.serverToken()) + "), running: "
-                    + (delivery != null && delivery.isRunning()) + ", api: " + settings.normalizedApiUrl()));
+                    + (delivery != null && delivery.isRunning()) + ", transport: "
+                    + (delivery == null ? "stopped" : delivery.transportMode()) + ", api: " + settings.normalizedApiUrl()));
         }
     }
 
@@ -99,6 +108,54 @@ final class CrafterCommand extends AbstractCommandCollection {
             if (!consoleOnly(context)) return;
             plugin.reload();
             context.sendMessage(Message.raw("[Crafter] Config reloaded."));
+        }
+    }
+
+    /**
+     * {@code /crafter link}: shows a code to enter on the store website. {@code /crafter link <code>}: claims a code the
+     * store website showed. The HTTP call runs on a worker thread; the answer goes back to the player.
+     */
+    private static final class Link extends CommandBase {
+        private final CrafterConnectorPlugin plugin;
+        private final OptionalArg<String> code;
+
+        Link(CrafterConnectorPlugin plugin) {
+            super("link", "Link your account to your store account");
+            this.plugin = plugin;
+            this.code = withOptionalArg("code", "Code shown on the store website (optional)", ArgTypes.STRING);
+            requireNoPermission();
+        }
+
+        @Override
+        protected void executeSync(CommandContext context) {
+            if (!context.isPlayer()) {
+                context.sendMessage(Message.raw("[Crafter] Players run this command in game."));
+                return;
+            }
+            PlayerLinkFlow flow = plugin.linkFlow();
+            if (flow == null) {
+                context.sendMessage(Message.raw("[Crafter] The connector is not started yet."));
+                return;
+            }
+            CommandSender sender = context.sender();
+            UUID uuid = sender.getUuid();
+            String playerUuid = uuid == null ? null : uuid.toString();
+            String username = sender.getUsername();
+            String typed = context.provided(code) ? context.get(code) : null;
+            Thread worker = new Thread(() -> {
+                List<String> lines = typed == null || typed.isBlank()
+                        ? flow.requestCode(playerUuid, username)
+                        : flow.claimCode(typed, playerUuid, username);
+                for (String line : lines) {
+                    try {
+                        sender.sendMessage(Message.raw(line));
+                    } catch (RuntimeException playerLeft) {
+                        return;
+                    }
+                }
+            }, "Crafter-Link");
+            worker.setDaemon(true);
+            worker.start();
         }
     }
 }

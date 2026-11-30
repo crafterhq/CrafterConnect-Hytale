@@ -25,7 +25,8 @@ class DeliveryServiceTest {
     private final ConnectorSettings settings = new ConnectorSettings()
             .apiUrl(api.baseUrl())
             .serverToken(FakeCrafterApi.ISSUED_TOKEN)
-            .commandDelayMs(0);
+            .commandDelayMs(0)
+            .transport(ConnectorSettings.TRANSPORT_HTTP); // the WebSocket transport is covered by WebSocketTransportTest
     private DeliveryService service = newService();
 
     @AfterEach
@@ -398,7 +399,8 @@ class DeliveryServiceTest {
     @Test
     void connect_saves_the_token_and_starts_delivering() throws Exception {
         api.validToken = null;
-        ConnectorSettings linked = new ConnectorSettings().apiUrl(api.baseUrl()).commandDelayMs(0);
+        ConnectorSettings linked = new ConnectorSettings().apiUrl(api.baseUrl()).commandDelayMs(0)
+                .transport(ConnectorSettings.TRANSPORT_HTTP);
         service.close();
         service = new DeliveryService(game, () -> linked.serverToken(game.savedToken), CrafterApiClientTest.httpClient());
         api.enqueue("cmd_1", "say purchase received");

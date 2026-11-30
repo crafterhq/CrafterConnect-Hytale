@@ -283,6 +283,12 @@ final class FakeCrafterApi implements AutoCloseable {
                 case "POST /plugin/v2/events" -> {
                     if (authorized(exchange, recorded)) eventsEndpoint(exchange, recorded);
                 }
+                case "POST /plugin/v2/hytale/link-codes" -> {
+                    if (authorized(exchange, recorded)) linkCode(exchange, recorded);
+                }
+                case "POST /plugin/v2/hytale/link-codes/claim" -> {
+                    if (authorized(exchange, recorded)) claimLinkCode(exchange, recorded);
+                }
                 default -> respond(exchange, 404, error("not_found"));
             }
         } catch (RuntimeException error) {
@@ -302,7 +308,7 @@ final class FakeCrafterApi implements AutoCloseable {
         String code = Json.string(body, "code");
         if (code == null) code = "";
         Integer protocol = Json.integer(body, "protocol");
-        if (protocol == null || protocol != 2) {
+        if (protocol == null || protocol < 2 || protocol > 3) {
             respond(exchange, 426, error("plugin_protocol_unsupported"));
             return;
         }
@@ -323,7 +329,7 @@ final class FakeCrafterApi implements AutoCloseable {
         response.put("serverId", "srv_1");
         response.put("serverToken", ISSUED_TOKEN);
         response.put("identityType", "hytale");
-        response.put("wsUrl", "wss://api.test.crafter.local/website/plugin/wss?protocol=2");
+        response.put("wsUrl", "wss://api.test.crafter.local/website/plugin/wss?protocol=3");
         response.put("pollUrl", baseUrl() + "/plugin/v2/commands");
         response.put("store", Map.of("name", "Example Store"));
         respond(exchange, 200, Json.write(response));
@@ -351,21 +357,7 @@ final class FakeCrafterApi implements AutoCloseable {
                 if (filter != null && command.player != null && !filter.contains(command.player)) continue;
                 command.state = State.CLAIMED;
                 command.attempts++;
-                Map<String, Object> item = new LinkedHashMap<>();
-                item.put("commandId", command.commandId);
-                item.put("command", command.command);
-                item.put("player", command.player);
-                if (command.player == null) {
-                    item.put("identity", null);
-                } else {
-                    Map<String, Object> identity = new LinkedHashMap<>();
-                    identity.put("type", command.identityType);
-                    identity.put("value", command.player);
-                    item.put("identity", identity);
-                }
-                if (command.requireOnline != null) item.put("requireOnline", command.requireOnline);
-                if (command.connector != null) item.put("connector", command.connector);
-                handedOut.add(item);
+                handedOut.add(commandJson(command));
             }
         }
         Map<String, Object> response = new LinkedHashMap<>();
@@ -375,7 +367,12 @@ final class FakeCrafterApi implements AutoCloseable {
     }
 
     private void acks(HttpExchange exchange, RecordedRequest request) throws IOException {
-        Map<String, Object> body = request.json();
+        int accepted = applyAcks(request.json());
+        respond(exchange, 200, Json.write(Map.of("accepted", accepted)));
+    }
+
+    /** Applies an ack body (HTTP acks, WebSocket ack message, hello.resume); returns the accepted count. */
+    int applyAcks(Map<String, Object> body) {
         int accepted = 0;
         synchronized (lock) {
             List<Object> acks = Json.array(body, "acks");
@@ -409,7 +406,92 @@ final class FakeCrafterApi implements AutoCloseable {
                 accepted++;
             }
         }
-        respond(exchange, 200, Json.write(Map.of("accepted", accepted)));
+        return accepted;
+    }
+
+    static Map<String, Object> commandJson(FakeCommand command) {
+        Map<String, Object> item = new LinkedHashMap<>();
+        item.put("commandId", command.commandId);
+        item.put("command", command.command);
+        item.put("player", command.player);
+        if (command.player == null) {
+            item.put("identity", null);
+        } else {
+            Map<String, Object> identity = new LinkedHashMap<>();
+            identity.put("type", command.identityType);
+            identity.put("value", command.player);
+            item.put("identity", identity);
+        }
+        if (command.requireOnline != null) item.put("requireOnline", command.requireOnline);
+        if (command.connector != null) item.put("connector", command.connector);
+        return item;
+    }
+
+    /**
+     * Claims commands for a WebSocket push (section 9.4/9.5): with {@code replay}, first every claimed (sent, unacked)
+     * command, then pending ones. {@code online} null = every player; otherwise only commands for those identities
+     * plus player-less ones.
+     */
+    List<Map<String, Object>> claimForPush(Set<String> online, boolean replay) {
+        List<Map<String, Object>> pushed = new ArrayList<>();
+        synchronized (lock) {
+            if (replay) {
+                for (FakeCommand command : commands) {
+                    if (command.state != State.CLAIMED) continue;
+                    command.attempts++;
+                    pushed.add(commandJson(command));
+                }
+            }
+            for (FakeCommand command : commands) {
+                if (command.state != State.PENDING) continue;
+                if (online != null && command.player != null && !online.contains(command.player)) continue;
+                command.state = State.CLAIMED;
+                command.attempts++;
+                pushed.add(commandJson(command));
+            }
+        }
+        return pushed;
+    }
+
+    // Account linking (#674)
+
+    static final String LINK_CODE = "K7QM4X";
+    static final String WEB_CODE = "WEB234";
+    /** The next link-code request answers already_linked. */
+    volatile boolean playerAlreadyLinked;
+
+    private void linkCode(HttpExchange exchange, RecordedRequest request) throws IOException {
+        Map<String, Object> body = request.json();
+        String uuid = Json.string(body, "uuid");
+        String username = Json.string(body, "username");
+        if (uuid == null || uuid.isEmpty() || username == null || username.isEmpty()) {
+            respond(exchange, 400, error("hytale_player_invalid"));
+            return;
+        }
+        Map<String, Object> response = new LinkedHashMap<>();
+        if (playerAlreadyLinked) {
+            response.put("status", "already_linked");
+            response.put("code", null);
+        } else {
+            response.put("status", "code_issued");
+            response.put("code", LINK_CODE);
+            response.put("expiresAt", "2026-12-01T12:10:00.000Z");
+            response.put("expiresInSeconds", 600);
+        }
+        respond(exchange, 200, Json.write(response));
+    }
+
+    private void claimLinkCode(HttpExchange exchange, RecordedRequest request) throws IOException {
+        Map<String, Object> body = request.json();
+        String code = Json.string(body, "code");
+        if (code == null || !WEB_CODE.equals(code.toUpperCase().replace("-", "").replace(" ", ""))) {
+            respond(exchange, 400, error("hytale_link_code_invalid"));
+            return;
+        }
+        Map<String, Object> response = new LinkedHashMap<>();
+        response.put("status", "linked");
+        response.put("storeUsername", "example");
+        respond(exchange, 200, Json.write(response));
     }
 
     private void eventsEndpoint(HttpExchange exchange, RecordedRequest request) throws IOException {

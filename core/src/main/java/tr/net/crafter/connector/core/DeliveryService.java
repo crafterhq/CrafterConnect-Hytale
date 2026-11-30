@@ -1,39 +1,74 @@
 package tr.net.crafter.connector.core;
 
+import java.lang.management.ManagementFactory;
+import java.net.URI;
 import java.net.http.HttpClient;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 
 /**
- * The protocol loop shared by connectors: hello, heartbeat every 30 s, poll every N seconds, run commands with
- * {variables}, ack / nack with a local journal for exactly-once execution (backend
- * docs/architecture/game-connectors.md). Same behaviour as the C# {@code Crafter.Connectors.Core.DeliveryService}.
+ * The connector shared by every game (backend docs/architecture/game-connectors.md): WebSocket protocol 3 with
+ * automatic HTTP long-poll fallback ({@link TransportManager}), commands run at most once ({@link CommandProcessor}:
+ * journal + in-flight set), acks kept in one outbox until the backend confirms them, player join / quit reporting and
+ * the backend's requests ({@code players.list}, {@code player.online}, {@code server.status}). {@link #cycle()} is one
+ * HTTP round (hello / heartbeat, acks, poll, run, acks), the same as the C# {@code Crafter.Connectors.Core}.
  */
 public final class DeliveryService implements AutoCloseable {
     static final Duration HEARTBEAT_EVERY = Duration.ofSeconds(30);
     static final Duration FIRST_BACKOFF = Duration.ofSeconds(5);
     static final Duration MAX_BACKOFF = Duration.ofMinutes(5);
     private static final int MAX_ACKS_PER_CALL = 200;
+    /** Events per {@code POST /plugin/v2/events} (protocol: 50). */
+    static final int MAX_EVENTS_PER_CALL = 50;
+    /** Player events kept while no transport can take them. */
+    static final int MAX_QUEUED_PLAYER_EVENTS = 500;
+    /** Players per {@code players.snapshot} / {@code players.list}. */
+    static final int MAX_SNAPSHOT_PLAYERS = 1000;
+    /** WebSocket path (protocol section 9.1). */
+    public static final String WS_PATH = "/website/plugin/wss?protocol=3";
+
+    public static final String CAPABILITY_PLAYERS = "players";
+    public static final String CAPABILITY_PLAYER_ONLINE = "player_online";
+    public static final String CAPABILITY_SERVER_STATUS = "server_status";
+    /** Capabilities the core answers for any game from {@link GameAdapter#onlinePlayers()} / {@link GameAdapter#serverInfo()}. */
+    public static final List<String> CORE_CAPABILITIES = List.of(CAPABILITY_PLAYERS, CAPABILITY_PLAYER_ONLINE, CAPABILITY_SERVER_STATUS);
 
     private final GameAdapter game;
     private final Supplier<ConnectorSettings> settings;
     private final CrafterApiClient api;
+    private final HttpClient http;
+    private final Timings timings;
+    private final String userAgent;
     private final ExecutedJournal journal;
-    private final List<Ack> pendingAcks = new ArrayList<>();
-    private final List<Nack> pendingNacks = new ArrayList<>();
-    private final Object ackLock = new Object();
+    private final AckOutbox outbox = new AckOutbox();
+    private final CommandProcessor processor;
+    private final PlayerPresence presence = new PlayerPresence();
+    private final SessionHost host = new SessionHost();
+    private final List<ConnectorEvent> queuedPlayerEvents = new ArrayList<>();
     private final Object lifecycleLock = new Object();
 
-    private Thread loop;
-    private AtomicBoolean loopStop;
+    private volatile TransportManager manager;
+    private volatile ScheduledExecutorService scheduler;
+    private volatile ExecutorService commandExecutor;
+    private volatile ExecutorService requestExecutor;
+    private volatile WebSocketSession activeSession;
+    private volatile Welcome lastWelcome;
+    private final AtomicBoolean nudgeScheduled = new AtomicBoolean();
     private long lastHeartbeatNanos;
     private boolean helloSent;
-    private Duration backoff = Duration.ZERO;
     private volatile boolean revoked;
 
     public DeliveryService(GameAdapter game, Supplier<ConnectorSettings> settings) {
@@ -42,17 +77,30 @@ public final class DeliveryService implements AutoCloseable {
 
     /** Sends API requests through {@code http} (tests point it at a fake API). */
     public DeliveryService(GameAdapter game, Supplier<ConnectorSettings> settings, HttpClient http) {
+        this(game, settings, http, Timings.defaults());
+    }
+
+    /** With custom transport timers (tests shorten them). */
+    public DeliveryService(GameAdapter game, Supplier<ConnectorSettings> settings, HttpClient http, Timings timings) {
         this.game = game;
         this.settings = settings;
-        this.api = new CrafterApiClient(settings, userAgent(game), http);
+        this.http = http;
+        this.timings = timings;
+        this.userAgent = userAgent(game);
+        this.api = new CrafterApiClient(settings, userAgent, http);
         this.journal = new ExecutedJournal(game.dataDirectory());
+        this.processor = new CommandProcessor(game, journal, outbox);
+        outbox.onAdded(() -> {
+            WebSocketSession session = activeSession;
+            if (session != null) session.scheduleFlush(timings.ackBatchDelay.toMillis());
+        });
     }
 
     public static String userAgent(GameAdapter game) {
         return "CrafterConnector/" + game.pluginVersion() + " (" + game.game() + "; " + game.platform() + ")";
     }
 
-    /** Retry delay after a failed cycle: 5 s, doubling, at most 5 min (protocol section 4.5). */
+    /** Retry delay after a failed HTTP cycle: 5 s, doubling, at most 5 min (protocol section 4.5). */
     public static Duration nextBackoff(Duration current) {
         if (current == null || current.isZero() || current.isNegative()) return FIRST_BACKOFF;
         Duration doubled = current.multipliedBy(2);
@@ -65,9 +113,25 @@ public final class DeliveryService implements AutoCloseable {
         return token.substring(0, Math.min(8, token.length())) + "…";
     }
 
+    /** {@code wsUrl} from the settings, else {@code apiUrl} with https → wss (http → ws) plus {@link #WS_PATH}. */
+    public static String webSocketUrl(ConnectorSettings settings) {
+        String configured = settings.wsUrl();
+        if (configured != null && !configured.isBlank()) return configured.strip();
+        String api = settings.normalizedApiUrl();
+        if (api.regionMatches(true, 0, "https://", 0, 8)) return "wss://" + api.substring(8) + WS_PATH;
+        if (api.regionMatches(true, 0, "http://", 0, 7)) return "ws://" + api.substring(7) + WS_PATH;
+        return api + WS_PATH;
+    }
+
     public boolean isRunning() {
-        Thread current = loop;
+        TransportManager current = manager;
         return current != null && current.isAlive();
+    }
+
+    /** {@code websocket}, {@code http} (fallback), {@code connecting} or {@code stopped}. */
+    public String transportMode() {
+        TransportManager current = manager;
+        return current == null || !current.isAlive() ? "stopped" : current.mode();
     }
 
     public void start() {
@@ -79,32 +143,30 @@ public final class DeliveryService implements AutoCloseable {
                 return;
             }
             revoked = false;
-            helloSent = false;
-            AtomicBoolean stop = new AtomicBoolean();
-            Thread thread = new Thread(() -> run(stop), "Crafter-Delivery");
-            thread.setDaemon(true);
-            loopStop = stop;
-            loop = thread;
-            thread.start();
-            game.logInfo("[Crafter] Delivery started (token " + tokenPrefix(current.serverToken()) + ", poll every "
-                    + current.effectivePollSeconds() + "s, online-only " + current.onlineOnly() + ").");
+            synchronized (this) {
+                helloSent = false;
+            }
+            scheduler = newScheduler();
+            commandExecutor = Executors.newSingleThreadExecutor(daemon("Crafter-Commands"));
+            requestExecutor = Executors.newFixedThreadPool(2, daemon("Crafter-Requests"));
+            long presenceMs = Math.max(10, timings.presenceInterval.toMillis());
+            scheduler.scheduleWithFixedDelay(this::presenceTick, presenceMs, presenceMs, TimeUnit.MILLISECONDS);
+            boolean httpOnly = ConnectorSettings.TRANSPORT_HTTP.equals(current.transport());
+            TransportManager created = new TransportManager(this, timings, httpOnly);
+            manager = created;
+            created.start();
+            game.logInfo("[Crafter] Delivery started (token " + tokenPrefix(current.serverToken()) + ", transport "
+                    + (httpOnly ? "http" : "websocket") + ", online-only " + current.onlineOnly() + ").");
         }
     }
 
     public void stop() {
         synchronized (lifecycleLock) {
-            Thread thread = loop;
-            AtomicBoolean stop = loopStop;
-            loop = null;
-            loopStop = null;
-            if (thread == null) return;
-            stop.set(true);
-            thread.interrupt();
-            try {
-                thread.join(5000);
-            } catch (InterruptedException interrupted) {
-                Thread.currentThread().interrupt();
-            }
+            TransportManager current = manager;
+            manager = null;
+            if (current != null) current.stop();
+            activeSession = null;
+            shutdownExecutors();
         }
     }
 
@@ -125,182 +187,521 @@ public final class DeliveryService implements AutoCloseable {
         return result;
     }
 
-    private void run(AtomicBoolean stop) {
-        while (!stop.get() && !revoked) {
-            long delayMs = settings.get().effectivePollSeconds() * 1000L;
-            try {
-                cycle();
-                backoff = Duration.ZERO;
-            } catch (InterruptedException interrupted) {
-                return;
-            } catch (TokenRevokedException tokenRevoked) {
-                revoked = true;
-                game.logError("[Crafter] The server token was revoked (server removed or reconnected). Run the connect command with a new link code.");
-                return;
-            } catch (CrafterApiException unreachable) {
-                backoff = nextBackoff(backoff);
-                delayMs = Math.max(delayMs, backoff.toMillis());
-                game.logWarning("[Crafter] API unreachable (" + unreachable.getClass().getSimpleName() + "); retrying in "
-                        + (delayMs / 1000) + "s.");
-            } catch (GameBusyException busy) {
-                // Acks collected before the game stalled are sent on the next cycle
-                if (settings.get().debug()) game.logInfo("[Crafter] Game server busy; trying again next cycle.");
-            } catch (RuntimeException error) {
-                game.logError("[Crafter] Delivery cycle failed: " + error.getClass().getSimpleName() + ": " + error.getMessage());
-            }
-            if (stop.get()) return;
-            try {
-                Thread.sleep(delayMs);
-            } catch (InterruptedException interrupted) {
-                return;
-            }
+    /**
+     * The game saw a player join or leave: compare the online list soon (the game may list the player a moment
+     * later). Cheap and non-blocking; safe from any thread, including the game thread.
+     */
+    public void playersChanged() {
+        ScheduledExecutorService current = scheduler;
+        if (current == null || !nudgeScheduled.compareAndSet(false, true)) return;
+        try {
+            current.schedule(() -> {
+                nudgeScheduled.set(false);
+                presenceTick();
+            }, timings.presenceNudgeDelay.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (RuntimeException shuttingDown) {
+            nudgeScheduled.set(false);
         }
     }
 
-    /** One delivery cycle: events, pending acks, poll, run, ack. Public so tests can drive it step by step. */
+    /** Connector → backend request over the WebSocket (section 9.9); fails with {@link RequestFailedException}. */
+    public CompletableFuture<Map<String, Object>> request(String method, Map<String, Object> data) {
+        WebSocketSession session = activeSession;
+        if (session == null || !session.isWelcomed()) {
+            return CompletableFuture.failedFuture(new RequestFailedException(RequestFailedException.NOT_CONNECTED, null));
+        }
+        return session.request(method, data);
+    }
+
+    /**
+     * In-game account linking (#674): a code the player types on the store website, bound to this server's store and
+     * the player's account id + name. Blocking HTTP call: never call it on the game thread.
+     */
+    public PlayerLinkCode requestLinkCode(String playerUuid, String username)
+            throws PlayerLinkException, CrafterApiException, InterruptedException {
+        return api.createPlayerLinkCode(game.game(), playerUuid, username);
+    }
+
+    /** In-game account linking (#674): the player typed a code shown on the store website. Blocking HTTP call. */
+    public PlayerLinkResult claimLinkCode(String code, String playerUuid, String username)
+            throws PlayerLinkException, CrafterApiException, InterruptedException {
+        return api.claimPlayerLinkCode(game.game(), code, playerUuid, username);
+    }
+
+    // HTTP transport (sections 4.3-4.5)
+
+    /** One HTTP round without long poll. Public so tests can drive it step by step. */
     public void cycle() throws CrafterApiException, GameBusyException, InterruptedException {
+        httpCycle(0);
+    }
+
+    /** One HTTP round: events, pending acks, poll (long poll up to {@code waitSeconds}), run, acks. Returns commands received. */
+    int httpCycle(int waitSeconds) throws CrafterApiException, GameBusyException, InterruptedException {
         ConnectorSettings current = settings.get();
         List<OnlinePlayer> online = game.onlinePlayers();
 
+        List<ConnectorEvent> events = new ArrayList<>();
         long now = System.nanoTime();
-        if (!helloSent || now - lastHeartbeatNanos >= HEARTBEAT_EVERY.toNanos()) {
-            ServerInfo info = game.serverInfo();
-            List<ConnectorEvent> events = new ArrayList<>();
-            if (!helloSent) {
-                Map<String, Object> hello = new LinkedHashMap<>();
-                hello.put("platform", game.platform());
-                hello.put("version", game.pluginVersion());
-                hello.put("protocol", 2);
-                hello.put("gameVersion", info.gameVersion());
-                hello.put("capabilities", List.of());
-                events.add(new ConnectorEvent("hello", hello));
+        boolean sayHello;
+        synchronized (this) {
+            sayHello = !helloSent;
+            if (sayHello || now - lastHeartbeatNanos >= HEARTBEAT_EVERY.toNanos()) {
+                ServerInfo info = game.serverInfo();
+                if (sayHello) {
+                    Map<String, Object> hello = new LinkedHashMap<>();
+                    hello.put("platform", game.platform());
+                    hello.put("version", game.pluginVersion());
+                    hello.put("protocol", 2);
+                    hello.put("gameVersion", info.gameVersion());
+                    hello.put("capabilities", List.of());
+                    events.add(new ConnectorEvent("hello", hello));
+                }
+                Map<String, Object> heartbeat = new LinkedHashMap<>();
+                heartbeat.put("online", online.size());
+                heartbeat.put("maxPlayers", info.maxPlayers());
+                events.add(new ConnectorEvent("heartbeat", heartbeat));
             }
-            Map<String, Object> heartbeat = new LinkedHashMap<>();
-            heartbeat.put("online", online.size());
-            heartbeat.put("maxPlayers", info.maxPlayers());
-            events.add(new ConnectorEvent("heartbeat", heartbeat));
-            api.sendEvents(events);
-            helloSent = true;
-            lastHeartbeatNanos = now;
+        }
+        List<ConnectorEvent> playerEvents = takeQueuedPlayerEvents(MAX_EVENTS_PER_CALL - events.size());
+        events.addAll(playerEvents);
+        if (!events.isEmpty()) {
+            try {
+                api.sendEvents(events);
+            } catch (CrafterApiException | InterruptedException failed) {
+                requeuePlayerEvents(playerEvents);
+                throw failed;
+            }
+            if (events.size() > playerEvents.size()) {
+                synchronized (this) {
+                    helloSent = true;
+                    lastHeartbeatNanos = now;
+                }
+            }
         }
 
         // Acks from the previous cycle that could not be sent go first
-        flushAcks();
+        flushAcksHttp();
 
         List<String> filter = null;
         if (current.onlineOnly()) {
             filter = new ArrayList<>();
             for (OnlinePlayer player : online) {
-                String id = identityOf(player);
+                String id = PlayerPresence.identityOf(player);
                 if (id != null && !id.isEmpty()) filter.add(id);
             }
         }
-        List<PendingCommand> commands = api.poll(filter, 0);
-        if (commands.isEmpty()) return;
+        List<PendingCommand> commands = api.poll(filter, waitSeconds);
+        if (commands.isEmpty()) return 0;
         if (current.debug()) game.logInfo("[Crafter] " + commands.size() + " command(s) received.");
+        if (waitSeconds > 0) online = game.onlinePlayers(); // a long poll may have taken a while
 
         for (PendingCommand command : commands) {
             if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
-            handle(command, online, current);
+            CommandProcessor.Result result = processor.process(command, online, current);
+            int delay = current.effectiveCommandDelayMs();
+            if (result == CommandProcessor.Result.EXECUTED && delay > 0) Thread.sleep(delay);
         }
-        flushAcks();
+        flushAcksHttp();
+        return commands.size();
     }
 
-    /** The identity sent in players=: SteamID64 on Steam games, otherwise the in-game name (Hytale username). */
-    private static String identityOf(OnlinePlayer player) {
-        return player.steamId64() != null && !player.steamId64().isEmpty() ? player.steamId64() : player.name();
+    /** HTTP mode begins (fallback or forced): say hello again on the first cycle. */
+    void httpStarting() {
+        synchronized (this) {
+            helloSent = false;
+        }
     }
 
-    private static OnlinePlayer findOnline(PendingCommand command, List<OnlinePlayer> online) {
-        String id = command.playerId();
-        if (id == null || id.isEmpty()) return null;
-        for (OnlinePlayer player : online) {
-            if (id.equals(player.steamId64())) return player;
+    private void flushAcksHttp() throws CrafterApiException, InterruptedException {
+        while (true) {
+            AckOutbox.Batch batch = outbox.take(MAX_ACKS_PER_CALL, MAX_ACKS_PER_CALL);
+            if (batch.isEmpty()) return;
+            try {
+                api.sendAcks(batch.acks(), batch.nacks());
+            } catch (CrafterApiException | InterruptedException | RuntimeException failed) {
+                outbox.release(batch);
+                throw failed;
+            }
+            outbox.confirm(batch);
         }
-        for (OnlinePlayer player : online) {
-            if (player.name().equalsIgnoreCase(id)) return player;
-        }
-        return null;
     }
 
-    private void handle(PendingCommand command, List<OnlinePlayer> online, ConnectorSettings current)
-            throws GameBusyException, InterruptedException {
-        String commandId = command.commandId();
-        if (commandId.isEmpty()) return;
-        if (command.connector() != null) {
-            nack(commandId, NackReasons.CONNECTOR_UNSUPPORTED);
-            return;
+    private List<ConnectorEvent> takeQueuedPlayerEvents(int max) {
+        synchronized (queuedPlayerEvents) {
+            int count = Math.max(0, Math.min(max, queuedPlayerEvents.size()));
+            List<ConnectorEvent> taken = new ArrayList<>(queuedPlayerEvents.subList(0, count));
+            queuedPlayerEvents.subList(0, count).clear();
+            return taken;
         }
-        if (journal.contains(commandId)) {
-            // Ran before but the ack was lost: ack again, never run twice
-            ack(commandId);
-            return;
-        }
-        if (command.identity() != null && "steam64".equals(command.identity().type())
-                && !CommandTemplate.isValidSteamId64(command.identity().value())) {
-            nack(commandId, NackReasons.PLAYER_IDENTITY_INVALID);
-            return;
-        }
+    }
 
-        OnlinePlayer player = findOnline(command, online);
-        String playerId = command.playerId();
-        boolean hasPlayer = playerId != null && !playerId.isEmpty();
-        boolean needsOnline = hasPlayer && (Boolean.TRUE.equals(command.requireOnline()) || current.onlineOnly()
-                || CommandTemplate.uses(command.command(), CommandTemplate.ONLINE_VARIABLES));
-        if (needsOnline && player == null) {
-            // Not an error: no ack, the backend hands it out again after the ack timeout
-            if (current.debug()) game.logInfo("[Crafter] " + commandId + " waits for the player to come online.");
-            return;
+    private void requeuePlayerEvents(List<ConnectorEvent> events) {
+        if (events.isEmpty()) return;
+        synchronized (queuedPlayerEvents) {
+            queuedPlayerEvents.addAll(0, events);
+            trimQueuedPlayerEvents();
         }
+    }
 
-        CommandTemplate.Rendered rendered = CommandTemplate.render(command.command(), CommandTemplate.values(command, player));
-        if (!rendered.ok()) {
-            String reason = rendered.failure() != null ? rendered.failure() : NackReasons.UNSAFE_VARIABLE;
-            nack(commandId, reason);
-            game.logWarning("[Crafter] " + commandId + " rejected (" + reason + ").");
-            return;
-        }
+    private void trimQueuedPlayerEvents() {
+        while (queuedPlayerEvents.size() > MAX_QUEUED_PLAYER_EVENTS) queuedPlayerEvents.remove(0);
+    }
 
+    // WebSocket transport (section 9)
+
+    WebSocketSession newSession() {
+        ConnectorSettings current = settings.get();
+        return new WebSocketSession(host, http, URI.create(webSocketUrl(current)), current.serverToken(), userAgent,
+                outbox, scheduler, timings);
+    }
+
+    /** The manager stopped waiting on {@code session}. */
+    void sessionEnded(WebSocketSession session) {
+        if (activeSession == session) activeSession = null;
+    }
+
+    /** {@code 4001} on the socket or {@code 401} on HTTP: stop until the connect command runs again. */
+    void revokedByBackend() {
+        if (revoked) return;
+        revoked = true;
+        activeSession = null;
+        game.logError("[Crafter] The server token was revoked (server removed or reconnected). Run the connect command with a new link code.");
+    }
+
+    /** Acks / nacks not yet confirmed by the backend (tests). */
+    int pendingAcks() {
+        return outbox.size();
+    }
+
+    boolean isRevoked() {
+        return revoked;
+    }
+
+    ConnectorSettings settings() {
+        return settings.get();
+    }
+
+    GameAdapter game() {
+        return game;
+    }
+
+    void logDebug(String message) {
+        if (settings.get().debug()) game.logInfo(message);
+    }
+
+    /** Capabilities this connector declares: what the game offers that the core can answer. */
+    List<String> declaredCapabilities() {
+        List<String> declared = new ArrayList<>();
+        List<String> offered;
         try {
-            game.execute(rendered.command());
-        } catch (GameBusyException | InterruptedException notStarted) {
-            throw notStarted;
-        } catch (Exception error) {
-            nack(commandId, NackReasons.COMMAND_FAILED);
-            game.logWarning("[Crafter] " + commandId + " failed: " + error.getClass().getSimpleName() + ".");
+            offered = game.capabilities();
+        } catch (RuntimeException error) {
+            offered = List.of();
+        }
+        for (String capability : CORE_CAPABILITIES) {
+            if (offered != null && offered.contains(capability)) declared.add(capability);
+        }
+        return declared;
+    }
+
+    /** {@code identity.type} for this server: from {@code welcome}, else SteamID64 when present, else the game id. */
+    private String identityType(OnlinePlayer player) {
+        Welcome welcome = lastWelcome;
+        if (welcome != null && welcome.identityType() != null) return welcome.identityType();
+        return player.steamId64() != null && !player.steamId64().isEmpty() ? "steam64" : game.game();
+    }
+
+    private Map<String, Object> playerJson(OnlinePlayer player) {
+        Map<String, Object> identity = new LinkedHashMap<>();
+        identity.put("type", identityType(player));
+        identity.put("value", PlayerPresence.identityOf(player));
+        Map<String, Object> json = new LinkedHashMap<>();
+        json.put("identity", identity);
+        json.put("name", player.name());
+        return json;
+    }
+
+    private Map<String, Object> playersBody(List<OnlinePlayer> online) {
+        List<Object> players = new ArrayList<>();
+        for (OnlinePlayer player : online) {
+            if (players.size() >= MAX_SNAPSHOT_PLAYERS) break;
+            String id = PlayerPresence.identityOf(player);
+            if (id != null && !id.isEmpty()) players.add(playerJson(player));
+        }
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("players", players);
+        body.put("maxPlayers", maxPlayers());
+        return body;
+    }
+
+    private int maxPlayers() {
+        try {
+            return game.serverInfo().maxPlayers();
+        } catch (GameBusyException | RuntimeException busy) {
+            return 0;
+        }
+    }
+
+    /** Joins and quits since the last report, sent on the socket or queued for HTTP. Runs on the timer thread. */
+    private void presenceTick() {
+        List<OnlinePlayer> online;
+        try {
+            online = game.onlinePlayers();
+        } catch (GameBusyException | RuntimeException busy) {
             return;
         }
-        journal.add(commandId);
-        ack(commandId);
-        game.logInfo("[Crafter] Delivered " + commandId + ".");
-        int delay = current.effectiveCommandDelayMs();
-        if (delay > 0) Thread.sleep(delay);
+        List<PlayerPresence.Change> changes = presence.reconcile(online);
+        if (changes.isEmpty()) return;
+        WebSocketSession session = activeSession;
+        boolean socket = session != null && session.isWelcomed();
+        boolean anyJoin = false;
+        for (PlayerPresence.Change change : changes) {
+            if (change.joined()) anyJoin = true;
+            if (socket) {
+                if (session.welcome().accepted(CAPABILITY_PLAYERS)) {
+                    session.sendEvent(change.joined() ? "player.join" : "player.quit", playerJson(change.player()));
+                }
+            } else {
+                Map<String, Object> data = new LinkedHashMap<>();
+                OnlinePlayer player = change.player();
+                if (player.steamId64() != null && !player.steamId64().isEmpty()) data.put("steamId", player.steamId64());
+                data.put("username", player.name());
+                synchronized (queuedPlayerEvents) {
+                    queuedPlayerEvents.add(new ConnectorEvent(change.joined() ? "player_join" : "player_left", data));
+                    trimQueuedPlayerEvents();
+                }
+            }
+        }
+        if (anyJoin) submitCommandWork(this::retryHeld);
     }
 
-    private void ack(String commandId) {
-        synchronized (ackLock) {
-            pendingAcks.add(Ack.executed(commandId));
+    /** After {@code welcome}: full player list (backend derives joins / quits from it). Runs on the timer thread. */
+    private void sendSnapshot(WebSocketSession session, Welcome welcome) {
+        if (!welcome.accepted(CAPABILITY_PLAYERS) || !session.isWelcomed()) return;
+        List<OnlinePlayer> online;
+        try {
+            online = game.onlinePlayers();
+        } catch (GameBusyException | RuntimeException busy) {
+            online = List.of();
+        }
+        presence.reset(online);
+        synchronized (queuedPlayerEvents) {
+            queuedPlayerEvents.clear(); // the snapshot replaces them
+        }
+        session.sendEvent("players.snapshot", playersBody(online));
+    }
+
+    /** Commands waiting for their player or for the game: try again. Runs on the command thread. */
+    private void retryHeld() {
+        for (PendingCommand command : processor.held()) {
+            if (!runPushed(command)) return;
         }
     }
 
-    private void nack(String commandId, String reason) {
-        synchronized (ackLock) {
-            pendingNacks.add(new Nack(commandId, reason));
+    /** Runs one command on the command thread; false when the thread is stopping or the game is busy. */
+    private boolean runPushed(PendingCommand command) {
+        ConnectorSettings current = settings.get();
+        try {
+            List<OnlinePlayer> online = game.onlinePlayers();
+            CommandProcessor.Result result = processor.process(command, online, current);
+            int delay = current.effectiveCommandDelayMs();
+            if (result == CommandProcessor.Result.EXECUTED && delay > 0) Thread.sleep(delay);
+            return true;
+        } catch (GameBusyException busy) {
+            processor.keep(command);
+            logDebug("[Crafter] Game server busy; " + command.commandId() + " runs later.");
+            return false;
+        } catch (InterruptedException stopping) {
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (RuntimeException error) {
+            game.logError("[Crafter] Command " + command.commandId() + " failed to process: " + error.getClass().getSimpleName());
+            return true;
         }
     }
 
-    private void flushAcks() throws CrafterApiException, InterruptedException {
-        List<Ack> acks;
-        List<Nack> nacks;
-        synchronized (ackLock) {
-            acks = new ArrayList<>(pendingAcks.subList(0, Math.min(MAX_ACKS_PER_CALL, pendingAcks.size())));
-            nacks = new ArrayList<>(pendingNacks.subList(0, Math.min(MAX_ACKS_PER_CALL, pendingNacks.size())));
+    private void submitCommandWork(Runnable work) {
+        ExecutorService executor = commandExecutor;
+        if (executor == null) return;
+        try {
+            executor.execute(work);
+        } catch (RuntimeException shuttingDown) {
+            // stopping
         }
-        if (acks.isEmpty() && nacks.isEmpty()) return;
-        api.sendAcks(acks, nacks);
-        synchronized (ackLock) {
-            pendingAcks.subList(0, acks.size()).clear();
-            pendingNacks.subList(0, nacks.size()).clear();
+    }
+
+    /** Backend → connector requests (section 9.9). Runs on a request thread. */
+    Map<String, Object> answerRequest(String method, Map<String, Object> data, Welcome welcome) {
+        String capability = switch (method) {
+            case "players.list" -> CAPABILITY_PLAYERS;
+            case "player.online" -> CAPABILITY_PLAYER_ONLINE;
+            case "server.status" -> CAPABILITY_SERVER_STATUS;
+            default -> null;
+        };
+        if (capability == null) throw failure("unknown_method", method + " is not supported");
+        if (!declaredCapabilities().contains(capability) || (welcome != null && !welcome.accepted(capability))) {
+            throw failure("capability_missing", capability);
+        }
+        try {
+            if (CAPABILITY_PLAYERS.equals(capability)) return playersBody(game.onlinePlayers());
+            if (CAPABILITY_PLAYER_ONLINE.equals(capability)) {
+                Map<String, Object> identity = Json.object(data, "identity");
+                String value = Json.string(identity, "value");
+                if (value == null || value.isEmpty()) throw failure("invalid_params", "identity.value is required");
+                List<OnlinePlayer> players = game.onlinePlayers();
+                OnlinePlayer player = CommandProcessor.HYTALE_UUID.equals(Json.string(identity, "type"))
+                        ? CommandProcessor.findByUuid(value, null, players)
+                        : CommandProcessor.findOnline(value, players);
+                Map<String, Object> result = new LinkedHashMap<>();
+                result.put("online", player != null);
+                if (player != null) result.put("name", player.name());
+                return result;
+            }
+            ServerInfo info = game.serverInfo();
+            Map<String, Object> result = new LinkedHashMap<>();
+            result.put("online", game.onlinePlayers().size());
+            result.put("maxPlayers", info.maxPlayers());
+            if (info.gameVersion() != null) result.put("gameVersion", info.gameVersion());
+            result.put("uptimeSeconds", ManagementFactory.getRuntimeMXBean().getUptime() / 1000);
+            return result;
+        } catch (GameBusyException busy) {
+            throw failure(RequestFailedException.BUSY, "Game server busy");
+        }
+    }
+
+    private static CompletionException failure(String code, String message) {
+        return new CompletionException(new RequestFailedException(code, message));
+    }
+
+    private final class SessionHost implements WebSocketSession.Host {
+        @Override
+        public Map<String, Object> helloData() {
+            ConnectorSettings current = settings.get();
+            Map<String, Object> protocol = new LinkedHashMap<>();
+            protocol.put("min", 3);
+            protocol.put("max", 3);
+            Map<String, Object> data = new LinkedHashMap<>();
+            data.put("protocol", protocol);
+            data.put("game", game.game());
+            data.put("platform", game.platform());
+            data.put("pluginVersion", game.pluginVersion());
+            try {
+                ServerInfo info = game.serverInfo();
+                if (info.gameVersion() != null) data.put("gameVersion", info.gameVersion());
+                data.put("maxPlayers", info.maxPlayers());
+            } catch (GameBusyException | RuntimeException booting) {
+                // optional fields
+            }
+            data.put("capabilities", declaredCapabilities());
+            data.put("onlineOnly", current.onlineOnly());
+            return data;
+        }
+
+        @Override
+        public void welcomed(WebSocketSession session, Welcome welcome) {
+            lastWelcome = welcome;
+            activeSession = session;
+            game.logInfo("[Crafter] Connected over WebSocket (capabilities " + welcome.capabilities() + ").");
+            ScheduledExecutorService timer = scheduler;
+            if (timer != null) {
+                try {
+                    timer.execute(() -> sendSnapshot(session, welcome));
+                } catch (RuntimeException shuttingDown) {
+                    // stopping
+                }
+            }
+            submitCommandWork(DeliveryService.this::retryHeld);
+        }
+
+        @Override
+        public void commandPushed(WebSocketSession session, PendingCommand command) {
+            submitCommandWork(() -> runPushed(command));
+        }
+
+        @Override
+        public CompletableFuture<Map<String, Object>> requestReceived(WebSocketSession session, String method,
+                                                                      Map<String, Object> data) {
+            ExecutorService executor = requestExecutor;
+            if (executor == null) return CompletableFuture.failedFuture(new RequestFailedException(RequestFailedException.BUSY, null));
+            try {
+                return CompletableFuture.supplyAsync(() -> answerRequest(method, data, session.welcome()), executor);
+            } catch (RuntimeException shuttingDown) {
+                return CompletableFuture.failedFuture(new RequestFailedException(RequestFailedException.BUSY, null));
+            }
+        }
+
+        @Override
+        public void eventReceived(WebSocketSession session, String name, Map<String, Object> data) {
+            // connectors.config needs the connectors capability (not declared); settings.updated is reserved
+            logDebug("[Crafter] Event " + name + " from Crafter ignored.");
+        }
+
+        @Override
+        public Map<String, Object> pingData() {
+            Map<String, Object> data = new LinkedHashMap<>();
+            try {
+                data.put("online", game.onlinePlayers().size());
+                data.put("maxPlayers", game.serverInfo().maxPlayers());
+            } catch (GameBusyException | RuntimeException busy) {
+                data.clear(); // optional
+            }
+            return data;
+        }
+
+        @Override
+        public void tick(WebSocketSession session) {
+            if (!processor.held().isEmpty()) submitCommandWork(DeliveryService.this::retryHeld);
+        }
+
+        @Override
+        public void logInfo(String message) {
+            game.logInfo(message);
+        }
+
+        @Override
+        public void logWarning(String message) {
+            game.logWarning(message);
+        }
+
+        @Override
+        public void logDebug(String message) {
+            DeliveryService.this.logDebug(message);
+        }
+    }
+
+    // Threads
+
+    private static ThreadFactory daemon(String name) {
+        return runnable -> {
+            Thread thread = new Thread(runnable, name);
+            thread.setDaemon(true);
+            return thread;
+        };
+    }
+
+    private static ScheduledExecutorService newScheduler() {
+        ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(1, daemon("Crafter-Timer"));
+        executor.setRemoveOnCancelPolicy(true);
+        executor.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
+        return executor;
+    }
+
+    private void shutdownExecutors() {
+        ScheduledExecutorService timer = scheduler;
+        ExecutorService commands = commandExecutor;
+        ExecutorService requests = requestExecutor;
+        scheduler = null;
+        commandExecutor = null;
+        requestExecutor = null;
+        if (timer != null) timer.shutdownNow();
+        if (requests != null) requests.shutdownNow();
+        if (commands != null) {
+            commands.shutdownNow();
+            try {
+                commands.awaitTermination(5, TimeUnit.SECONDS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 }

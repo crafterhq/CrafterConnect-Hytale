@@ -66,8 +66,8 @@ class CrafterApiClientTest {
         assertEquals("hytale", body.get("game"));
         assertEquals("hytale", body.get("platform"));
         assertEquals("1.0.0", body.get("pluginVersion"));
-        assertEquals(2L, body.get("protocol"));
-        assertEquals("http_poll", body.get("transport"));
+        assertEquals(3L, body.get("protocol"));
+        assertEquals("ws", body.get("transport"));
         Map<String, Object> server = Json.object(body, "server");
         assertEquals("Main", server.get("name"));
         assertEquals("203.0.113.10", server.get("host"));

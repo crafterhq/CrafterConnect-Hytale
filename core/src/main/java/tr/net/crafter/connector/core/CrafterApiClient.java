@@ -99,8 +99,8 @@ public final class CrafterApiClient {
         body.put("game", game);
         body.put("platform", platform);
         body.put("pluginVersion", pluginVersion);
-        body.put("protocol", 2);
-        body.put("transport", "http_poll");
+        body.put("protocol", 3);
+        body.put("transport", "ws");
         body.put("server", serverJson);
 
         HttpRequest request = request("/plugin/v2/connect", REQUEST_TIMEOUT)
@@ -189,6 +189,61 @@ public final class CrafterApiClient {
                 .POST(json(body))
                 .build();
         ensureOk(send(request));
+    }
+
+    /**
+     * {@code POST /plugin/v2/<game>/link-codes} (#674): a code the player types on the store website. A player whose
+     * account is already linked in this store gets {@code already_linked} and no code.
+     */
+    public PlayerLinkCode createPlayerLinkCode(String game, String playerUuid, String username)
+            throws PlayerLinkException, CrafterApiException, InterruptedException {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("uuid", playerUuid);
+        body.put("username", username);
+        Map<String, Object> parsed = linkCall("/plugin/v2/" + game + "/link-codes", body);
+        String status = Json.string(parsed, "status");
+        if (status == null) throw new PlayerLinkException("invalid_response");
+        Integer seconds = Json.integer(parsed, "expiresInSeconds");
+        return new PlayerLinkCode(status, Json.string(parsed, "code"), Json.string(parsed, "expiresAt"),
+                seconds == null ? 0 : seconds);
+    }
+
+    /** {@code POST /plugin/v2/<game>/link-codes/claim} (#674): the player typed a code shown on the store website. */
+    public PlayerLinkResult claimPlayerLinkCode(String game, String code, String playerUuid, String username)
+            throws PlayerLinkException, CrafterApiException, InterruptedException {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("code", code);
+        body.put("uuid", playerUuid);
+        body.put("username", username);
+        Map<String, Object> parsed = linkCall("/plugin/v2/" + game + "/link-codes/claim", body);
+        String status = Json.string(parsed, "status");
+        if (status == null) throw new PlayerLinkException("invalid_response");
+        return new PlayerLinkResult(status, Json.string(parsed, "storeUsername"));
+    }
+
+    private Map<String, Object> linkCall(String path, Map<String, Object> body)
+            throws PlayerLinkException, CrafterApiException, InterruptedException {
+        HttpRequest request = authorized(path, REQUEST_TIMEOUT)
+                .header("Content-Type", "application/json")
+                .POST(json(body))
+                .build();
+        HttpResponse<String> response = send(request);
+        int status = response.statusCode();
+        if (status == 401) throw new TokenRevokedException();
+        if (status < 200 || status > 299) {
+            String type = null;
+            try {
+                type = Json.string(Json.parseObject(response.body()), "type");
+            } catch (Json.JsonException notJson) {
+                // fall through to http_<status>
+            }
+            throw new PlayerLinkException(type != null ? type : "http_" + status);
+        }
+        try {
+            return Json.parseObject(response.body());
+        } catch (Json.JsonException notJson) {
+            throw new PlayerLinkException("invalid_response");
+        }
     }
 
     /** {@code POST /plugin/v2/events} (hello, heartbeat, player_join, player_left); nothing to send = no request. */

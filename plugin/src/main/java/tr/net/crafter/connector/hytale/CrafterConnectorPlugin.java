@@ -4,6 +4,8 @@ import com.hypixel.hytale.server.core.HytaleServer;
 import com.hypixel.hytale.server.core.HytaleServerConfig;
 import com.hypixel.hytale.server.core.command.system.CommandManager;
 import com.hypixel.hytale.server.core.console.ConsoleSender;
+import com.hypixel.hytale.server.core.event.events.player.PlayerConnectEvent;
+import com.hypixel.hytale.server.core.event.events.player.PlayerDisconnectEvent;
 import com.hypixel.hytale.server.core.io.ServerManager;
 import com.hypixel.hytale.server.core.plugin.JavaPlugin;
 import com.hypixel.hytale.server.core.plugin.JavaPluginInit;
@@ -27,16 +29,18 @@ import tr.net.crafter.connector.core.DeliveryService;
 import tr.net.crafter.connector.core.GameAdapter;
 import tr.net.crafter.connector.core.GameBusyException;
 import tr.net.crafter.connector.core.OnlinePlayer;
+import tr.net.crafter.connector.core.PlayerLinkFlow;
 import tr.net.crafter.connector.core.ServerInfo;
 
 /**
  * Crafter connector for Hytale servers (game {@code hytale}, platform {@code hytale}, identity {@code hytale} = the
  * buyer's store username). Built against the Hytale server API {@code com.hypixel.hytale:Server} (version pinned in
- * {@code gradle.properties}). Every Hytale call lives in this class and {@link CrafterCommand}; the protocol, delivery
- * loop, templates and journal are in the game-independent core.
+ * {@code gradle.properties}). Every Hytale call lives in this class and {@link CrafterCommand}; the protocol
+ * (WebSocket protocol 3 with HTTP long-poll fallback), delivery, templates, journal and account linking flow are in the
+ * game-independent core.
  */
 public final class CrafterConnectorPlugin extends JavaPlugin implements GameAdapter {
-    public static final String VERSION = "1.0.0";
+    public static final String VERSION = "1.1.0";
 
     /** How long one console command may take before it counts as delivered (it was already dispatched). */
     private static final long COMMAND_TIMEOUT_SECONDS = 30;
@@ -45,6 +49,7 @@ public final class CrafterConnectorPlugin extends JavaPlugin implements GameAdap
     private volatile ConnectorSettings config = new ConnectorSettings();
     private volatile ConnectorFiles.SavedState state = ConnectorFiles.SavedState.EMPTY;
     private volatile DeliveryService delivery;
+    private volatile PlayerLinkFlow linkFlow;
     private volatile ServerInfo lastInfo;
 
     public CrafterConnectorPlugin(JavaPluginInit init) {
@@ -62,11 +67,25 @@ public final class CrafterConnectorPlugin extends JavaPlugin implements GameAdap
         config = files.loadConfig();
         state = files.loadState();
         getCommandRegistry().registerCommand(new CrafterCommand(this));
+        // Join / quit hints: the core compares the online list shortly after (and every few seconds anyway), so a
+        // player who is not listed yet when the event fires is reported on the next comparison
+        getEventRegistry().<PlayerDisconnectEvent>register(PlayerDisconnectEvent.class, event -> playersChanged());
+        getEventRegistry().<PlayerConnectEvent>registerAsync(PlayerConnectEvent.class,
+                future -> future.thenApply(event -> {
+                    playersChanged();
+                    return event;
+                }));
+    }
+
+    private void playersChanged() {
+        DeliveryService current = delivery;
+        if (current != null) current.playersChanged();
     }
 
     @Override
     protected void start() {
         delivery = new DeliveryService(this, this::currentSettings);
+        linkFlow = new PlayerLinkFlow(delivery);
         logInfo("[Crafter] Connector " + VERSION + ", data folder " + getDataDirectory().toAbsolutePath() + ".");
         delivery.start();
     }
@@ -75,6 +94,7 @@ public final class CrafterConnectorPlugin extends JavaPlugin implements GameAdap
     protected void shutdown() {
         DeliveryService current = delivery;
         delivery = null;
+        linkFlow = null;
         if (current != null) current.close();
     }
 
@@ -91,6 +111,10 @@ public final class CrafterConnectorPlugin extends JavaPlugin implements GameAdap
 
     DeliveryService delivery() {
         return delivery;
+    }
+
+    PlayerLinkFlow linkFlow() {
+        return linkFlow;
     }
 
     /** Re-reads config.json and restarts delivery (the {@code /crafter reload} command). */
@@ -131,7 +155,9 @@ public final class CrafterConnectorPlugin extends JavaPlugin implements GameAdap
         List<OnlinePlayer> players = new ArrayList<>();
         for (PlayerRef player : universe.getPlayers()) {
             String username = player.getUsername();
-            if (username != null && !username.isEmpty()) players.add(OnlinePlayer.named(username));
+            if (username == null || username.isEmpty()) continue;
+            java.util.UUID uuid = player.getUuid();
+            players.add(OnlinePlayer.hytale(username, uuid == null ? null : uuid.toString()));
         }
         return players;
     }
@@ -211,6 +237,12 @@ public final class CrafterConnectorPlugin extends JavaPlugin implements GameAdap
             if (known != null) return known;
             throw new GameBusyException();
         }
+    }
+
+    /** Answered by the core from {@link #onlinePlayers()} and {@link #serverInfo()}. No console capability. */
+    @Override
+    public List<String> capabilities() {
+        return DeliveryService.CORE_CAPABILITIES;
     }
 
     @Override

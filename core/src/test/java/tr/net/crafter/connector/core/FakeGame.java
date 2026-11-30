@@ -31,6 +31,8 @@ final class FakeGame implements GameAdapter, AutoCloseable {
     volatile String savedToken;
     volatile String savedServerId;
     volatile ServerInfo info = new ServerInfo("Test server", "203.0.113.10", 5520, "0.7.7", 32);
+    /** Protocol 3 capabilities offered (the core answers these three). */
+    volatile List<String> capabilities = List.of("players", "player_online", "server_status");
 
     FakeGame() {
         this("hytale", "hytale");
@@ -123,6 +125,11 @@ final class FakeGame implements GameAdapter, AutoCloseable {
     public ServerInfo serverInfo() throws GameBusyException {
         if (busy) throw new GameBusyException();
         return info;
+    }
+
+    @Override
+    public List<String> capabilities() {
+        return capabilities;
     }
 
     @Override

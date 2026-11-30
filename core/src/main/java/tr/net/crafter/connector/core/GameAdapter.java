@@ -27,6 +27,15 @@ public interface GameAdapter {
 
     ServerInfo serverInfo() throws GameBusyException;
 
+    /**
+     * Protocol 3 capabilities this game offers (section 9.10). The core answers {@code players},
+     * {@code player_online} and {@code server_status} from {@link #onlinePlayers()} and {@link #serverInfo()} and
+     * declares only those of them listed here; anything else is ignored. Default: none.
+     */
+    default List<String> capabilities() {
+        return List.of();
+    }
+
     /** Stores a new token (and server id) so it survives restarts. */
     void saveToken(String serverToken, String serverId);
 
