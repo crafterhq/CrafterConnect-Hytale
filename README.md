@@ -1,9 +1,47 @@
-# Crafter Connector for Hytale
+# CrafterConnect for Hytale
 
-Delivers Crafter store purchases to a Hytale server. Protocol: backend `docs/architecture/game-connectors.md`
-(catalog game `hytale`, platform `hytale`, identity type `hytale`; backend flag `GAME_CONNECTOR_HYTALE`). Transport:
+Crafter store connector for Hytale (Hytale server plugin). It delivers purchases from your [Crafter](https://crafter.net.tr) store to
+your game server in real time over WebSocket (automatic HTTP long-poll fallback), with online-only delivery and
+exactly-once command execution.
+
+**Requires:** Hytale server 0.7.7 or newer.
+
+## Install
+
+Download the files from [GitHub Releases](https://github.com/crafterhq/CrafterConnect-Hytale/releases/latest):
+
+| File | Where it goes |
+| :-- | :-- |
+| `CrafterConnector-Hytale-1.1.0.jar` | the server's `mods/` folder (Java 25) |
+
+## Connect
+
+1. In the Crafter panel open **Servers → Connect server**, choose Hytale and copy the link code (`XXXX-XXXX`, valid
+   15 minutes, single use).
+2. Run on the **server console** (not in game):
+
+   ```
+   crafter connect XXXX-XXXX
+   ```
+
+3. `crafter status` shows whether the server is linked and which transport it uses. The server token is stored locally;
+   keep that file private.
+
+Config file: `config.json` in the plugin data folder (the path is printed at start-up). Every key is described under *Config* below.
+
+## Links
+
+- Documentation: https://docs.crafter.net.tr/en/guide/game-servers/hytale
+- Support and store: https://crafter.net.tr
+- Releases: https://github.com/crafterhq/CrafterConnect-Hytale/releases
+- Changelog: [CHANGELOG.md](CHANGELOG.md)
+- License: [MIT](LICENSE)
+
+---
+
+Delivers Crafter store purchases to a Hytale server. Protocol: Crafter game connector protocol 3. Transport:
 **WebSocket protocol 3** (section 9: pushes, ack batches, requests both ways) with automatic **HTTP long-poll
-fallback** (sections 4.3-4.5). Account linking: `/crafter link` (#674).
+fallback** (sections 4.3-4.5).
 
 ## Requirements
 
@@ -12,9 +50,9 @@ fallback** (sections 4.3-4.5). Account linking: `/crafter link` (#674).
 - Outbound HTTPS and WebSocket (`wss://`, same host) to the Crafter API. Without WebSocket (a proxy that blocks it)
   the connector falls back to HTTP by itself.
 
-## Install
+## Install in detail
 
-1. Take `CrafterConnector-Hytale-<version>.jar` from the CI artifact (`connectors/hytale/`) or build it (see
+1. Take `CrafterConnector-Hytale-<version>.jar` from the latest GitHub release
    *Build*).
 2. Copy the jar to the server's `mods/` folder and start (or restart) the server. The console shows
    `[Crafter] Connector 1.1.0, data folder <path>.` and
@@ -60,7 +98,7 @@ Created with the defaults on first start. Edit it, then run `crafter reload`.
 
 ## Player identity
 
-Hytale servers use identity type `hytale` (backend game-connectors.md section 3 and #674 section 9.1):
+Hytale servers use identity type `hytale`:
 
 - **Linked buyer** (in-game `/crafter link`, a website code, or "Sign in with Hytale"): `player` is the Hytale
   username, `identity` is `{ "type": "hytale_uuid", "value": "<profile UUID>" }`. The connector matches the online
@@ -92,7 +130,7 @@ Examples (use the commands your server and its plugins actually provide):
 - `perm group add {player_id} vip` (a permissions plugin's command)
 - `say Thanks for supporting the server, {player_name}!`
 
-Store rules for Hytale (#648, enforced by the backend): no randomised rewards, no official Hytale / Hypixel branding,
+Store rules for Hytale (enforced by the Crafter backend): no randomised rewards, no official Hytale / Hypixel branding,
 the store needs an age rating and shows refund terms before checkout; the server operator is the merchant of record
 (Hytale EULA 7.7).
 
@@ -146,7 +184,6 @@ command id and reason, never with the full command.
 ## Build
 
 ```
-cd hytale
 gradle build        # Gradle 9.8+, JDK 25
 ```
 
@@ -160,8 +197,6 @@ gradle build        # Gradle 9.8+, JDK 25
 - `plugin/`: the Hytale plugin. Compiled against `com.hypixel.hytale:Server` (`compileOnly`, version in
   `gradle.properties`) from the official repository `https://maven.hytale.com/release` (anonymous download, about
   110 MB). The jar bundles `core/` and the `manifest.json` the server reads.
-
-CI (`azure-pipelines.yml`) runs `gradle build` in the official `gradle:9.8.2-jdk25` container.
 
 ## Hytale API used (pinned: `com.hypixel.hytale:Server:0.7.7`)
 
@@ -200,42 +235,3 @@ Sources:
   dispatch in `ConsoleModule$ConsoleRunnable`)
 - Community docs used for orientation only: https://hytale-docs.pages.dev/modding/plugins/plugin-system/,
   https://wiki.hytaleservers.host/Plugin_Manifest
-
-## Manual smoke test (dev)
-
-Run before a release, on a throwaway server. Needs a dev store with the Hytale flag on (`GAME_CONNECTOR_HYTALE`
-unset or `on`), a store age rating set, and a buyer account whose store username equals a Hytale account username.
-
-1. **Server.** A machine with Java 25 (Temurin), at least 4 GB RAM (6 GB is comfortable), ~5 GB free disk
-   (`Assets.zip` is ~3.3 GB plus worlds), UDP 5520 open. Download the server with the official `hytale-downloader`
-   (needs a Hytale account that owns the game, OAuth device login) or copy `Server/` + `Assets.zip` from the launcher
-   install. Start `java -XX:AOTCache=HytaleServer.aot -jar HytaleServer.jar --assets Assets.zip --disable-sentry`
-   and authenticate with `/auth login device`.
-2. **Plugin.** Copy `CrafterConnector-Hytale-1.1.0.jar` from the CI artifact (`connectors/hytale/`) to `mods/`,
-   restart. Expect `[Crafter] Connector 1.1.0, data folder …` and `[Crafter] Not linked yet. …`. No warning about
-   the plugin's target server version.
-3. **Config.** In the data folder's `config.json` set `"apiUrl": "https://dev-api.crafter.net.tr"`, `"debug": true`,
-   then `crafter reload`.
-4. **Link.** dev-app.crafter.net.tr → the store → *Servers → Connect server* → Hytale → copy the code. On the server
-   console: `crafter connect <CODE>`. Expect `[Crafter] Linked to store "<store>" (token cct_xxxx…)` and
-   `[Crafter] Delivery started (token cct_xxxx…, transport websocket, online-only true).` and
-   `[Crafter] Connected over WebSocket (capabilities [players, player_online, server_status]).` `crafter status`
-   shows `transport: websocket`. The server shows as online in the panel within ~30 s. `state.json` exists; the full token appears nowhere in the console or `logs/`.
-5. **Help text.** `crafter` without arguments lists `connect`, `status`, `reload` with readable
-   descriptions. In game, `/crafter status` answers "Run this command on the server console".
-6. **Product.** Create a test product on that server with the command `say crafter test {player_id} {player_name}`.
-7. **Purchase.** Join the server with the Hytale account, buy the product on the dev storefront (test payment).
-   Within ~2 s (pushed over the WebSocket): the `say` broadcast with your username, `[Crafter] Delivered
-   cmd_…`. The order shows as delivered in the panel.
-8. **Online-only.** Leave the server, buy again: nothing runs. Join: it runs within a few seconds.
-9. **Unknown command.** A product with the command `nosuchcommand {player_id}`: nacked as `command_failed`, the order
-   goes to *needs review*.
-10. **Exactly once.** Restart the server right after a delivery: the command does not run again.
-11. **Revoke.** Delete the server in the panel: one `[Crafter] The server token was revoked …` line, polling stops.
-12. **Account link.** In game, `/crafter link`: a 6-character code and its expiry appear only in your chat (not in
-    the console). Enter it on the store website while signed in; the account shows as linked. `/crafter link` again
-    says the account is already linked. A product with `say {player_uuid}` prints your profile UUID.
-13. **Fallback.** Block WebSocket to the API (e.g. a proxy without upgrade support, or point `apiUrl` at an HTTP-only
-    reverse proxy): after three attempts `[Crafter] WebSocket unavailable after 3 attempts …`, `crafter status` shows
-    `transport: http` and purchases still arrive. Unblock: within ~5 min `[Crafter] WebSocket is back; leaving HTTP
-    mode.`
