@@ -1,6 +1,6 @@
 # CrafterConnect for Hytale
 
-Crafter store connector for Hytale (Hytale server plugin). It delivers purchases from your [Crafter](https://crafter.net.tr) store to
+Crafter store connector for Hytale (Hytale server plugin). It delivers purchases from your [Crafter](https://crafter.so) store to
 your game server in real time over WebSocket (automatic HTTP long-poll fallback), with online-only delivery and
 exactly-once command execution.
 
@@ -31,8 +31,8 @@ Config file: `config.json` in the plugin data folder (the path is printed at sta
 
 ## Links
 
-- Documentation: https://docs.crafter.net.tr/en/guide/game-servers/hytale
-- Support and store: https://crafter.net.tr
+- Documentation: https://docs.crafter.so/en/guide/game-servers/connectors
+- Support and store: https://crafter.so
 - Releases: https://github.com/crafterhq/CrafterConnect-Hytale/releases
 - Changelog: [CHANGELOG.md](CHANGELOG.md)
 - License: [MIT](LICENSE)
